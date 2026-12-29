@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"imuslab.com/zoraxy/mod/dynamicproxy"
@@ -314,22 +315,6 @@ func ImportConfigFromZip(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Upload file is not a zip file", http.StatusInternalServerError)
 		return
 	}
-	// Create the target directory to unzip the files
-	targetDir := CONF_FOLDER
-	if utils.FileExists(targetDir) {
-		// Backup the old config to old
-		// backupPath := filepath.Dir(*path_conf) + filepath.Base(*path_conf) + ".old_" + strconv.Itoa(int(time.Now().Unix()))
-		// os.Rename(*path_conf, backupPath)
-		if err := os.Rename(CONF_FOLDER, CONF_FOLDER+".old_"+strconv.Itoa(int(time.Now().Unix()))); err != nil {
-			SystemWideLogger.PrintAndLog("Backup", "Unable to backup old configuration folder", err)
-		}
-	}
-
-	err = os.MkdirAll(targetDir, os.ModePerm)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to create target directory: %v", err), http.StatusInternalServerError)
-		return
-	}
 
 	// Open the zip file
 	zipReader, err := zip.NewReader(file, handler.Size)
@@ -338,69 +323,39 @@ func ImportConfigFromZip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	restoreDatabase := false
-
-	// Extract each file from the zip archive
+	// Check all names before anything is unpacked
+	var configFiles []*zip.File
+	var databaseFile *zip.File
 	for _, zipFile := range zipReader.File {
-		// Open the file in the zip archive
-		rc, err := zipFile.Open()
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to open file in zip: %v", err), http.StatusInternalServerError)
-			return
-		}
-		defer func() {
-			if err := rc.Close(); err != nil {
-				SystemWideLogger.PrintAndLog("Backup", "Unable to close zip entry", err)
-			}
-		}()
-
 		// Sanitize the file name to prevent path traversal (zip-slip)
-		cleanedName := filepath.Clean(filepath.FromSlash(zipFile.Name))
+		cleanedName := cleanZipFileName(zipFile)
 		cleanedNameSlash := filepath.ToSlash(cleanedName)
-		fmt.Println("Restoring: " + cleanedNameSlash)
 		if cleanedNameSlash == "sys.db" {
-			// Sysdb replacement. Close the database and restore
-			sysdb.Close()
-			restoreDatabase = true
-		} else if !strings.HasPrefix(cleanedNameSlash, "conf/") {
+			databaseFile = zipFile
+		} else if strings.HasPrefix(cleanedNameSlash, "conf/") {
+			// Resolve to absolute path and verify it stays within the target directory
+			absTargetDir, _ := filepath.Abs(CONF_FOLDER)
+			absFilePath, _ := filepath.Abs(cleanedName)
+			if !strings.HasPrefix(absFilePath, absTargetDir+string(os.PathSeparator)) {
+				http.Error(w, "Invalid file path in zip", http.StatusBadRequest)
+				return
+			}
+			configFiles = append(configFiles, zipFile)
+		} else {
 			// Malformed zip file.
 			http.Error(w, "Invalid zip file structure or version too old", http.StatusInternalServerError)
 			return
 		}
+	}
+	if len(configFiles) == 0 {
+		http.Error(w, "No configuration found in zip file", http.StatusInternalServerError)
+		return
+	}
 
-		// Resolve to absolute path and verify it stays within the target directory
-		absTargetDir, _ := filepath.Abs(targetDir)
-		absFilePath, _ := filepath.Abs(cleanedName)
-		if cleanedNameSlash != "sys.db" && !strings.HasPrefix(absFilePath, absTargetDir+string(os.PathSeparator)) {
-			http.Error(w, "Invalid file path in zip", http.StatusBadRequest)
-			return
-		}
-
-		// Check if parent dir exists
-		if !utils.FileExists(filepath.Dir(cleanedName)) {
-			if err := os.MkdirAll(filepath.Dir(cleanedName), 0o775); err != nil {
-				SystemWideLogger.PrintAndLog("Backup", "Unable to create parent directory", err)
-			}
-		}
-
-		// Create the file
-		newFile, err := os.Create(cleanedName)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to create file: %v", err), http.StatusInternalServerError)
-			return
-		}
-		defer func() {
-			if err := newFile.Close(); err != nil {
-				SystemWideLogger.PrintAndLog("Backup", "Unable to close restored file", err)
-			}
-		}()
-
-		// Copy the file contents from the zip to the new file
-		_, err = io.Copy(newFile, rc)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to extract file from zip: %v", err), http.StatusInternalServerError)
-			return
-		}
+	if err := restoreConfig(configFiles, databaseFile); err != nil {
+		SystemWideLogger.PrintAndLog("Backup", "Unable to restore configuration", err)
+		http.Error(w, fmt.Sprintf("Failed to restore configuration: %v", err), http.StatusInternalServerError)
+		return
 	}
 
 	// Send a success response
@@ -410,13 +365,133 @@ func ImportConfigFromZip(w http.ResponseWriter, r *http.Request) {
 		SystemWideLogger.Println(err)
 	}
 
-	if restoreDatabase {
+	if databaseFile != nil {
 		go func() {
 			SystemWideLogger.Println("Database altered. Restarting in 3 seconds...")
 			time.Sleep(3 * time.Second)
 			os.Exit(0)
 		}()
 	}
+}
+
+// restoreLock keeps two imports from using the same temporary files
+var restoreLock sync.Mutex
+
+// restoreConfig replaces the configuration folder, and the system database if the
+// backup has one. Both are unpacked next to the live files first, so a failure
+// or a killed process leaves the live ones alone.
+func restoreConfig(configFiles []*zip.File, databaseFile *zip.File) error {
+	restoreLock.Lock()
+	defer restoreLock.Unlock()
+
+	const newDatabase = "sys.db.restoring"
+	newFolder := filepath.Clean(CONF_FOLDER) + ".restoring"
+	removeNew := func() error { return errors.Join(os.RemoveAll(newFolder), os.RemoveAll(newDatabase)) }
+	if err := removeNew(); err != nil {
+		return err
+	}
+	defer func() {
+		if err := removeNew(); err != nil {
+			SystemWideLogger.PrintAndLog("Backup", "Unable to remove temporary restore files", err)
+		}
+	}()
+
+	if err := extractConfig(configFiles, newFolder); err != nil {
+		return err
+	}
+	if databaseFile == nil {
+		return replaceConfigFolder(configFiles, newFolder)
+	}
+	if err := errors.Join(extractZipFile(databaseFile, newDatabase), os.Chmod(newDatabase, 0o600)); err != nil {
+		return err
+	}
+
+	// Sysdb replacement. Close the database and restore
+	sysdb.Close()
+	err := os.Rename(newDatabase, "sys.db")
+	if err != nil {
+		// It can't be replaced, for example because it is a mount point
+		SystemWideLogger.PrintAndLog("Backup", "Unable to replace the database file, writing into it instead", err)
+		err = overwriteDatabase(databaseFile)
+	}
+	if err == nil {
+		err = replaceConfigFolder(configFiles, newFolder)
+	}
+	if err != nil {
+		return fmt.Errorf("%w; please restart Zoraxy, its database is closed", err)
+	}
+	return nil
+}
+
+// overwriteDatabase writes into the existing file and puts its old content back on an error
+func overwriteDatabase(databaseFile *zip.File) error {
+	oldDatabase, err := os.ReadFile("sys.db")
+	if err != nil {
+		return err
+	}
+	if err := extractZipFile(databaseFile, "sys.db"); err != nil {
+		return errors.Join(err, os.WriteFile("sys.db", oldDatabase, 0o600))
+	}
+	return nil
+}
+
+// replaceConfigFolder puts newFolder, which holds the unpacked files, in place of
+// the live folder
+func replaceConfigFolder(configFiles []*zip.File, newFolder string) error {
+	// Backup the old config to old
+	backupPath := CONF_FOLDER + ".old_" + strconv.Itoa(int(time.Now().Unix()))
+	if err := os.Rename(CONF_FOLDER, backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		// It can't be renamed, for example because it is a mount point
+		SystemWideLogger.PrintAndLog("Backup", "Unable to backup old configuration folder", err)
+		return extractConfig(configFiles, CONF_FOLDER)
+	}
+	if err := os.Rename(newFolder, CONF_FOLDER); err != nil {
+		return errors.Join(err, os.Rename(backupPath, CONF_FOLDER))
+	}
+	return nil
+}
+
+// extractConfig unpacks the files, whose names the caller has checked, into folder
+func extractConfig(configFiles []*zip.File, folder string) error {
+	absConfig, err := filepath.Abs(CONF_FOLDER)
+	if err != nil {
+		return err
+	}
+	for _, zipFile := range configFiles {
+		absName, err := filepath.Abs(cleanZipFileName(zipFile))
+		if err != nil {
+			return err
+		}
+		name, err := filepath.Rel(absConfig, absName)
+		if err != nil {
+			return err
+		}
+		if err := extractZipFile(zipFile, filepath.Join(folder, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func cleanZipFileName(zipFile *zip.File) string {
+	return filepath.Clean(filepath.FromSlash(zipFile.Name))
+}
+
+func extractZipFile(zipFile *zip.File, name string) error {
+	fmt.Println("Restoring: " + filepath.ToSlash(cleanZipFileName(zipFile)))
+	if err := os.MkdirAll(filepath.Dir(name), 0o775); err != nil {
+		return err
+	}
+	rc, err := zipFile.Open()
+	if err != nil {
+		return err
+	}
+	newFile, err := os.Create(name)
+	if err != nil {
+		return errors.Join(err, rc.Close())
+	}
+	_, err = io.Copy(newFile, rc)
+	return errors.Join(err, newFile.Close(), rc.Close())
 }
 
 func handleLoggerConfig(w http.ResponseWriter, r *http.Request) {
